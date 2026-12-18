@@ -19,12 +19,12 @@
   },
   "homepage": "https://github.com/ken107/service-manager#readme",
   "devDependencies": {
-    "@types/node": "^25.9.1",
+    "@types/node": "^24.19.5",
     "@types/tmp": "^0.2.6",
-    "typescript": "^6.0.3"
+    "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@service-broker/client-node": "^2.5.0",
+    "@service-broker/client-node": "^2.6.6",
     "dotenv": "^17.4.2",
     "rxjs": "^7.8.2",
     "tmp": "^0.2.7"
