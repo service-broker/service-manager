@@ -6,7 +6,8 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
-    "start": "node dist/index"
+    "start": "node dist/index",
+    "test": "npm run build && node --experimental-test-module-mocks --test"
   },
   "repository": {
     "type": "git",
