@@ -20,6 +20,9 @@ const clients = {};
 const state = await loadState();
 const stateChange$ = new rxjs.Subject();
 const topicHistory = {};
+//identifies the current run of each service, so callbacks from a previous run can't change the state of a newer one
+//kept outside of Service so it isn't persisted or broadcast
+const serviceRuns = new WeakMap();
 for (const topic of Object.values(state.topics)) {
     sb.subscribe(topic.topicName, (text) => onTopicMessage(topic, text));
 }
@@ -267,6 +270,8 @@ async function startService(siteName, serviceName) {
     const service = site.services[serviceName];
     assert(service, "Service not exists");
     assert(service.status == ServiceStatus.STOPPED, "Service not stopped");
+    const run = {};
+    serviceRuns.set(service, run);
     const commands = config.commands[site.operatingSystem];
     ssh(site.hostName, interpolate(commands.startService, {
         deployFolder: site.deployFolder,
@@ -274,7 +279,10 @@ async function startService(siteName, serviceName) {
         startCommand: service.startCommand || config.startCommand
     }))
         .catch(err => "OK")
-        .then(() => setStopped(site, service));
+        .then(() => {
+        if (serviceRuns.get(service) == run)
+            setStopped(site, service);
+    });
     service.status = ServiceStatus.STARTING;
     stateChange$.next({ op: "replace", path: `/sites/${siteName}/services/${serviceName}/status`, value: service.status });
 }
@@ -301,12 +309,15 @@ async function stopService(siteName, serviceName) {
     waitUntilStopped(site, service, 6);
 }
 async function waitUntilStopped(site, service, timeout) {
+    const pid = service.pid;
     try {
         const commands = config.commands[site.operatingSystem];
-        await ssh(site.hostName, interpolate(commands.checkService, { pid: service.pid, timeout }));
+        await ssh(site.hostName, interpolate(commands.checkService, { pid, timeout }));
     }
     catch (err) {
-        setStopped(site, service);
+        //skip if the service was already marked stopped, or has since been restarted
+        if (service.pid == pid)
+            setStopped(site, service);
     }
 }
 async function killService(siteName, serviceName) {

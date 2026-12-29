@@ -75,6 +75,9 @@ const clients: Record<string, Client> = {}
 const state: State = await loadState()
 const stateChange$ = new rxjs.Subject<Patch>()
 const topicHistory: Record<string, string[]> = {}
+//identifies the current run of each service, so callbacks from a previous run can't change the state of a newer one
+//kept outside of Service so it isn't persisted or broadcast
+const serviceRuns = new WeakMap<Service, object>()
 
 for (const topic of Object.values(state.topics)) {
   sb.subscribe(topic.topicName, (text: string) => onTopicMessage(topic, text))
@@ -342,6 +345,9 @@ async function startService(siteName: string, serviceName: string): Promise<void
   assert(service, "Service not exists");
   assert(service.status == ServiceStatus.STOPPED, "Service not stopped");
 
+  const run = {};
+  serviceRuns.set(service, run);
+
   const commands = config.commands[site.operatingSystem];
   ssh(site.hostName, interpolate(commands.startService, {
       deployFolder: site.deployFolder,
@@ -349,7 +355,9 @@ async function startService(siteName: string, serviceName: string): Promise<void
       startCommand: service.startCommand || config.startCommand
     }))
     .catch(err => "OK")
-    .then(() => setStopped(site, service))
+    .then(() => {
+      if (serviceRuns.get(service) == run) setStopped(site, service);
+    })
 
   service.status = ServiceStatus.STARTING;
   stateChange$.next({op: "replace", path: `/sites/${siteName}/services/${serviceName}/status`, value: service.status});
@@ -382,12 +390,14 @@ async function stopService(siteName: string, serviceName: string): Promise<void>
 }
 
 async function waitUntilStopped(site: Site, service: Service, timeout: number): Promise<void> {
+  const pid = service.pid;
   try {
     const commands = config.commands[site.operatingSystem];
-    await ssh(site.hostName, interpolate(commands.checkService, {pid: service.pid, timeout}));
+    await ssh(site.hostName, interpolate(commands.checkService, {pid, timeout}));
   }
   catch (err) {
-    setStopped(site, service);
+    //skip if the service was already marked stopped, or has since been restarted
+    if (service.pid == pid) setStopped(site, service);
   }
 }
 
