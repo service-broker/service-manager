@@ -75,6 +75,9 @@ const clients: Record<string, Client> = {}
 const state: State = await loadState()
 const stateChange$ = new rxjs.Subject<Patch>()
 const topicHistory: Record<string, string[]> = {}
+//identifies the current run of each service, so callbacks from a previous run can't change the state of a newer one
+//kept outside of Service so it isn't persisted or broadcast
+const serviceRuns = new WeakMap<Service, object>()
 
 for (const topic of Object.values(state.topics)) {
   sb.subscribe(topic.topicName, (text: string) => onTopicMessage(topic, text))
@@ -342,6 +345,9 @@ async function startService(siteName: string, serviceName: string): Promise<void
   assert(service, "Service not exists");
   assert(service.status == ServiceStatus.STOPPED, "Service not stopped");
 
+  const run = {};
+  serviceRuns.set(service, run);
+
   const commands = config.commands[site.operatingSystem];
   ssh(site.hostName, interpolate(commands.startService, {
       deployFolder: site.deployFolder,
@@ -349,7 +355,9 @@ async function startService(siteName: string, serviceName: string): Promise<void
       startCommand: service.startCommand || config.startCommand
     }))
     .catch(err => "OK")
-    .then(() => setStopped(site, service))
+    .then(() => {
+      if (serviceRuns.get(service) == run) setStopped(site, service);
+    })
 
   service.status = ServiceStatus.STARTING;
   stateChange$.next({op: "replace", path: `/sites/${siteName}/services/${serviceName}/status`, value: service.status});
@@ -372,23 +380,12 @@ async function stopService(siteName: string, serviceName: string): Promise<void>
   const service = site.services[serviceName];
   assert(service, "Service not exists");
   assert(service.status == ServiceStatus.STARTED, "Service not started");
-  assert(service.endpointId, "FATAL endpointId null");
+  const endpointId = service.endpointId;
+  assert(endpointId, "FATAL endpointId null");
 
-  await sb.requestTo(service.endpointId, "service-manager-client", {header: {method: "shutdown", pid: service.pid}});
-  service.status = ServiceStatus.STOPPING;
-  stateChange$.next({op: "replace", path: `/sites/${siteName}/services/${serviceName}/status`, value: service.status});
-
-  waitUntilStopped(site, service, 6);
-}
-
-async function waitUntilStopped(site: Site, service: Service, timeout: number): Promise<void> {
-  try {
-    const commands = config.commands[site.operatingSystem];
-    await ssh(site.hostName, interpolate(commands.checkService, {pid: service.pid, timeout}));
-  }
-  catch (err) {
-    setStopped(site, service);
-  }
+  await requestStop(site, service, 6, () =>
+    sb.requestTo(endpointId, "service-manager-client", {header: {method: "shutdown", pid: service.pid}})
+  );
 }
 
 
@@ -401,13 +398,31 @@ async function killService(siteName: string, serviceName: string): Promise<void>
   assert(service.status == ServiceStatus.STARTED || service.status == ServiceStatus.STOPPING, "Service not started or stopping");
 
   const commands = config.commands[site.operatingSystem];
-  await ssh(site.hostName, interpolate(commands.killService, {pid: service.pid}));
+  await requestStop(site, service, 3, () =>
+    ssh(site.hostName, interpolate(commands.killService, {pid: service.pid}))
+  );
+}
+
+
+async function requestStop(site: Site, service: Service, timeout: number, send: () => Promise<unknown>): Promise<void> {
+  const run = serviceRuns.get(service);
+  const pid = service.pid;
+  const isCurrent = () => serviceRuns.get(service) === run && service.pid === pid;
+
+  await send();
+  if (!isCurrent()) return;
+
   if (service.status != ServiceStatus.STOPPING) {
     service.status = ServiceStatus.STOPPING;
-    stateChange$.next({op: "replace", path: `/sites/${siteName}/services/${serviceName}/status`, value: service.status});
+    stateChange$.next({op: "replace", path: `/sites/${site.siteName}/services/${service.serviceName}/status`, value: service.status});
   }
 
-  waitUntilStopped(site, service, 3);
+  // Keep monitoring in the background so the caller only waits for the command.
+  const commands = config.commands[site.operatingSystem];
+  ssh(site.hostName, interpolate(commands.checkService, {pid, timeout}))
+    .catch(() => {
+      if (isCurrent()) setStopped(site, service);
+    });
 }
 
 
